@@ -55,8 +55,17 @@ import {
   WHAPI_SENT_QUEUE_NAME,
 } from './constants'
 
+const DAY_IN_MS = 24 * 60 * 60 * 1000
+/** Yango caps `limit` at 500 for orders/list. */
+const ORDER_SYNC_PAGE_LIMIT = 500
+/** Safety net: ~250k orders for a single day window is already impossible. */
+const MAX_ORDER_SYNC_PAGES = 500
+
+type OrderSyncWindow = { label: string; from: string; to: string }
+
 export class RabbitmqService {
   private readonly logger = new Logger(RabbitmqService.name)
+  private ordersSyncRunning = false
 
   constructor(
     @Inject('WHAPI_RECEIVED_SERVICE')
@@ -1792,25 +1801,17 @@ export class RabbitmqService {
     }
   }
 
-  @Cron('0 */8 * * *')
+  @Cron(CronExpression.EVERY_HOUR)
   async syncYangoOrders() {
     const lookbackDays = this.getYangoOrderSyncLookbackDays()
-
-    this.logger.log(
-      `Starting Yango orders sync for ${lookbackDays} closed day(s)...`,
-    )
-
-    try {
-      for (let dayOffset = lookbackDays; dayOffset >= 1; dayOffset -= 1) {
-        await this.syncYangoOrdersForClosedDay(dayOffset)
-      }
-
-      this.logger.log('Yango orders sync completed')
-    } catch (error) {
-      this.logger.error(
-        `Yango orders sync failed: ${this.extractErrorMessage(error)}`,
-      )
+    // dayOffset 0 is today up to now, so the running period stays current
+    // between two hourly runs. Re-syncing a day is free: every order upserts.
+    const windows: OrderSyncWindow[] = []
+    for (let dayOffset = lookbackDays; dayOffset >= 0; dayOffset -= 1) {
+      windows.push(this.getUtcDayWindow(dayOffset))
     }
+
+    await this.runOrderSync('syncYangoOrders', windows)
   }
 
   private extractErrorMessage(error: unknown): string {
@@ -1836,65 +1837,151 @@ export class RabbitmqService {
     return rawLookbackDays
   }
 
-  private getClosedUtcDayWindow(daysAgo: number) {
+  /** `daysAgo` 0 is today from midnight UTC up to now. */
+  private getUtcDayWindow(daysAgo: number): OrderSyncWindow {
     const now = new Date()
-    const from = new Date(
-      Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth(),
-        now.getUTCDate() - daysAgo,
-        0,
-        0,
-        0,
-        0,
-      ),
+    const from = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() - daysAgo,
     )
-    const to = new Date(
-      Date.UTC(
-        now.getUTCFullYear(),
-        now.getUTCMonth(),
-        now.getUTCDate() - daysAgo + 1,
-        0,
-        0,
-        0,
-        0,
-      ),
-    )
+    const to = Math.min(from + DAY_IN_MS, now.getTime())
 
     return {
-      label: from.toISOString().slice(0, 10),
-      from: from.toISOString(),
-      to: to.toISOString(),
+      label: new Date(from).toISOString().slice(0, 10),
+      from: new Date(from).toISOString(),
+      to: new Date(to).toISOString(),
     }
   }
 
-  private async syncYangoOrdersForClosedDay(daysAgo: number) {
-    const { from, to, label } = this.getClosedUtcDayWindow(daysAgo)
-    let offset = 0
-    const limit = 500
+  /**
+   * Cuts [from, to) into one window per UTC day. Each window is fetched and
+   * logged on its own, so a long backfill makes steady, restartable progress
+   * instead of one unbounded request.
+   */
+  private getUtcDayWindows(from: Date, to: Date): OrderSyncWindow[] {
+    const windows: OrderSyncWindow[] = []
+    let start = from.getTime()
+    const end = to.getTime()
+
+    while (start < end) {
+      const startDate = new Date(start)
+      const nextMidnight = Date.UTC(
+        startDate.getUTCFullYear(),
+        startDate.getUTCMonth(),
+        startDate.getUTCDate() + 1,
+      )
+      const windowEnd = Math.min(nextMidnight, end)
+
+      windows.push({
+        label: startDate.toISOString().slice(0, 10),
+        from: startDate.toISOString(),
+        to: new Date(windowEnd).toISOString(),
+      })
+      start = windowEnd
+    }
+
+    return windows
+  }
+
+  /** Day windows covering [from, to), for callers that need the plan first. */
+  planOrderSyncWindows(from: Date, to: Date): OrderSyncWindow[] {
+    return this.getUtcDayWindows(from, to)
+  }
+
+  /**
+   * Backfills every order booked in [from, to), one UTC day at a time.
+   * Used by the admin endpoint; the hourly cron shares the same machinery.
+   */
+  async syncYangoOrdersRange(from: Date, to: Date) {
+    return this.runOrderSync(
+      'backfillYangoOrders',
+      this.getUtcDayWindows(from, to),
+    )
+  }
+
+  /**
+   * One order sync at a time. A backfill and the hourly cron would otherwise
+   * fetch the same days at once and fight over the same rows.
+   */
+  private async runOrderSync(jobName: string, windows: OrderSyncWindow[]) {
+    if (this.ordersSyncRunning) {
+      this.logger.warn(
+        `${jobName}: another order sync is still running, skipping this run`,
+      )
+      return { skipped: true, windows: windows.length }
+    }
+
+    this.ordersSyncRunning = true
+    const startedAt = Date.now()
+    let done = 0
+    let failed = 0
+
+    this.logger.log(`${jobName}: syncing ${windows.length} day window(s)...`)
+
+    try {
+      for (const window of windows) {
+        try {
+          await this.syncYangoOrdersForWindow(window, jobName)
+          done += 1
+        } catch (error) {
+          // One bad day must not abandon the rest of a month-long backfill.
+          failed += 1
+          this.logger.error(
+            `${jobName}: window ${window.label} failed: ${this.extractErrorMessage(error)}`,
+          )
+        }
+      }
+    } finally {
+      this.ordersSyncRunning = false
+    }
+
+    const seconds = Math.round((Date.now() - startedAt) / 1000)
+    this.logger.log(
+      `${jobName}: completed ${done}/${windows.length} window(s), ${failed} failed, in ${seconds}s`,
+    )
+
+    return { skipped: false, windows: windows.length, done, failed, seconds }
+  }
+
+  private async syncYangoOrdersForWindow(
+    window: OrderSyncWindow,
+    jobName: string,
+  ) {
+    const { from, to, label } = window
+    let cursor: string | undefined
     let page = 0
     let fetchedOrders = 0
     let syncedOrders = 0
     let failedOrders = 0
+    let truncated = false
     const syncLog = await this.syncJobLogService.create({
-      jobName: 'syncYangoOrders',
+      jobName,
       windowLabel: label,
       windowFrom: new Date(from),
       windowTo: new Date(to),
       status: SyncJobStatus.RUNNING,
     })
 
-    this.logger.log(`Syncing Yango orders for ${label} (${from} -> ${to})...`)
+    this.logger.log(`${jobName}: window ${label} (${from} -> ${to})...`)
 
     try {
       while (true) {
+        if (page >= MAX_ORDER_SYNC_PAGES) {
+          truncated = true
+          this.logger.error(
+            `${jobName}: window ${label} hit the ${MAX_ORDER_SYNC_PAGES}-page cap; stopping instead of looping`,
+          )
+          break
+        }
+
         page += 1
 
         const response = await this.yangoService.listOrders(
           from,
           to,
-          offset,
-          limit,
+          cursor,
+          ORDER_SYNC_PAGE_LIMIT,
         )
         const orders = response.orders ?? []
 
@@ -1940,15 +2027,19 @@ export class RabbitmqService {
           }
         }
 
-        offset += orders.length
-
-        if (orders.length < limit) {
+        // Yango omits the cursor on the last page. An unchanged cursor means no
+        // progress, which is exactly what made the old loop spin forever: this
+        // endpoint ignores `offset` entirely.
+        if (!response.cursor || response.cursor === cursor) {
           break
         }
+        cursor = response.cursor
       }
 
       const status =
-        failedOrders > 0 ? SyncJobStatus.PARTIAL_FAIL : SyncJobStatus.SUCCESS
+        failedOrders > 0 || truncated
+          ? SyncJobStatus.PARTIAL_FAIL
+          : SyncJobStatus.SUCCESS
 
       await this.syncJobLogService.update(syncLog.id, {
         status,
@@ -1957,10 +2048,13 @@ export class RabbitmqService {
         fetchedCount: fetchedOrders,
         syncedCount: syncedOrders,
         failedCount: failedOrders,
+        errorMessage: truncated
+          ? `Stopped at the ${MAX_ORDER_SYNC_PAGES}-page cap`
+          : null,
       })
 
       this.logger.log(
-        `Yango orders sync window ${label} completed: pages=${page}, fetched=${fetchedOrders}, synced=${syncedOrders}, failed=${failedOrders}`,
+        `${jobName}: window ${label} done: pages=${page}, fetched=${fetchedOrders}, synced=${syncedOrders}, failed=${failedOrders}`,
       )
     } catch (error) {
       await this.syncJobLogService.update(syncLog.id, {

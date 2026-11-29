@@ -378,14 +378,21 @@ export class YangoService {
     }
   }
 
+  /**
+   * Yango pages this endpoint by cursor. It silently ignores `offset`, so
+   * paging with one returns the first page forever.
+   *
+   * `limit` is capped at 500 by the API. Pass the `cursor` from the previous
+   * response to advance; the response omits it on the last page.
+   */
   async listOrders(
     from: string,
     to: string,
-    offset = 0,
+    cursor?: string,
     limit = 500,
   ): Promise<YangoOrderListResponseDto> {
     try {
-      const payload = {
+      const payload: Record<string, unknown> = {
         query: {
           park: {
             id: process.env.YANGO_PARK_ID,
@@ -397,9 +404,9 @@ export class YangoService {
             },
           },
         },
-        offset,
         limit,
       }
+      if (cursor) payload.cursor = cursor
       const response = await this.executeWithRetry('listOrders', () =>
         lastValueFrom(
           this.httpService.post(

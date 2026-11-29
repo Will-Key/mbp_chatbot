@@ -50,4 +50,6 @@ export class YangoOrderDto {
 
 export class YangoOrderListResponseDto {
   orders: YangoOrderDto[]
+  /** Absent on the last page. Yango ignores `offset`; paging is cursor-only. */
+  cursor?: string
 }
